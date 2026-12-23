@@ -35,12 +35,18 @@ inputs:
       group as a JSON array in the release output. Empty disables grouping.
     required: false
     default: ""
+  releasesSince:
+    description: >-
+      When provided, return a JSON array in the release output containing all
+      matching releases with a SemVer version strictly higher than this version.
+    required: false
+    default: ""
   token:
     description: "The GitHub token or personal access token"
     required: false
 outputs:
   release:
-    description: "Latest release version tag, or JSON array when groupBy is set"
+    description: "Latest release version tag, or JSON array when groupBy or releasesSince is set"
   id:
     description: "Latest release ID"
   description:

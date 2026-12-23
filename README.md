@@ -8,16 +8,17 @@ Example Repository - https://github.com/ophiosdev/github-action-latest-release
 
 ### Inputs
 
-| Name               | Description                                                               | Required | Default | Example                                |
-| ------------------ | ------------------------------------------------------------------------- | -------- | ------- | -------------------------------------- |
-| repository         | The repository name in full                                               | Yes      | N/A     | ophiosdev/github-action-latest-release |
-| includeDrafts      | Whether to include draft releases. Defaults to false.                     | No       | false   | "true"                                 |
-| includePreReleases | Whether to include prerelease versions. Defaults to false.                | No       | false   | "true"                                 |
-| excludes           | Regular expression to match and exclude release tag names.                | No       | (empty) | "^v0\\.1"                              |
-| includes           | Regular expression to match and include release tag names.                | No       | (empty) | "^v1\\."                               |
-| fallbackToTags     | Fall back to the latest tag when no releases are found                    | No       | false   | "true"                                 |
-| groupBy            | Return the latest release per major, minor or patch group as a JSON array | No       | (empty) | "major"                                |
-| token              | The GitHub token or personal access token                                 | No       | (empty) | `${{ secrets.GITHUB_TOKEN }}`          |
+| Name               | Description                                                                   | Required | Default | Example                                |
+| ------------------ | ----------------------------------------------------------------------------- | -------- | ------- | -------------------------------------- |
+| repository         | The repository name in full                                                   | Yes      | N/A     | ophiosdev/github-action-latest-release |
+| includeDrafts      | Whether to include draft releases. Defaults to false.                         | No       | false   | "true"                                 |
+| includePreReleases | Whether to include prerelease versions. Defaults to false.                    | No       | false   | "true"                                 |
+| excludes           | Regular expression to match and exclude release tag names.                    | No       | (empty) | "^v0\\.1"                              |
+| includes           | Regular expression to match and include release tag names.                    | No       | (empty) | "^v1\\."                               |
+| fallbackToTags     | Fall back to the latest tag when no releases are found                        | No       | false   | "true"                                 |
+| groupBy            | Return the latest release per major, minor or patch group as a JSON array     | No       | (empty) | "major"                                |
+| releasesSince      | Return matching releases with SemVer higher than this version as a JSON array | No       | (empty) | "v1.10.0"                              |
+| token              | The GitHub token or personal access token                                     | No       | (empty) | `${{ secrets.GITHUB_TOKEN }}`          |
 
 When `fallbackToTags` is enabled, repositories that do not publish releases -
 for example
@@ -38,13 +39,13 @@ and how to
 
 <!-- textlint-disable terminology -->
 
-| Name        | Description                         | Example                                                       |
-| ----------- | ----------------------------------- | ------------------------------------------------------------- |
-| release     | The latest release version tag      | v0.3.0                                                        |
-| id          | The latest release version id       | 12345                                                         |
-| description | The latest release description body | This is an example release                                    |
-| url         | API URL for the latest release      | https://api.github.com/repos/owner/repo/releases/12345        |
-| assetsUrl   | API URL for release assets          | https://api.github.com/repos/owner/repo/releases/12345/assets |
+| Name        | Description                                                         | Example                                                       |
+| ----------- | ------------------------------------------------------------------- | ------------------------------------------------------------- |
+| release     | Latest release tag, or JSON array with `groupBy` or `releasesSince` | v0.3.0                                                        |
+| id          | The latest release version id                                       | 12345                                                         |
+| description | The latest release description body                                 | This is an example release                                    |
+| url         | API URL for the latest release                                      | https://api.github.com/repos/owner/repo/releases/12345        |
+| assetsUrl   | API URL for release assets                                          | https://api.github.com/repos/owner/repo/releases/12345/assets |
 
 <!-- textlint-enable terminology -->
 
@@ -76,7 +77,40 @@ For example, using `groupBy: major` with releases
 ]
 ```
 
-Use the array as a dynamic matrix to run a job once for each selected version
+Set `releasesSince` to a SemVer version to return every matching release with
+a higher version, sorted newest first. An optional leading `v` or `V` is
+accepted. If `groupBy` is also set, releases are filtered before grouping.
+The output is a JSON array with the same object fields as `groupBy`. Other
+outputs are not set:
+
+When no matching releases are newer, `release` is `[]` and the action succeeds.
+
+```yaml
+with:
+  repository: owner/repo
+  releasesSince: v1.10.0
+```
+
+```json
+[
+  {
+    "release": "v1.12.0",
+    "id": "12345",
+    "description": "Release body",
+    "url": "https://api.github.com/repos/owner/repo/releases/12345",
+    "assetsUrl": "https://api.github.com/repos/owner/repo/releases/12345/assets"
+  },
+  {
+    "release": "v1.11.0",
+    "id": "12300",
+    "description": "Release body",
+    "url": "https://api.github.com/repos/owner/repo/releases/12300",
+    "assetsUrl": "https://api.github.com/repos/owner/repo/releases/12300/assets"
+  }
+]
+```
+
+Use either array as a dynamic matrix to run a job once per release or selected
 group. The `include` wrapper turns the returned array of objects into a GitHub
 Actions matrix; each object's fields are available through the `matrix` context.
 
