@@ -1,5 +1,27 @@
 import * as core from "@actions/core"
 import { Octokit } from "@octokit/rest"
+import * as semver from "semver"
+
+const PER_PAGE = 100
+
+async function fetchAllPages<T>(fetchPage: (page: number) => Promise<{ data: T[] }>): Promise<T[]> {
+  const items: T[] = []
+  for (let page = 1; ; page += 1) {
+    const response = await fetchPage(page)
+    items.push(...response.data)
+    if (response.data.length < PER_PAGE) return items
+  }
+}
+
+function parseSemVer(version: string): semver.SemVer | null {
+  const normalized = version.replace(/^[vV]/, "")
+  if (normalized.trim() !== normalized || /^[vV]/.test(normalized)) return null
+  return semver.parse(normalized)
+}
+
+function compareSemVerTags(a: string, b: string): number {
+  return semver.compare(parseSemVer(a)!, parseSemVer(b)!)
+}
 
 export function compareVersions(a: string, b: string): number {
   const aParts = a.match(/\d+/g)?.map(Number) ?? []
@@ -28,6 +50,7 @@ export function groupByVersion<T>(
   groupBy: GroupBy,
   versionOf: (x: T) => string,
   toOutput: (x: T) => ReleaseOutput,
+  compare: (a: string, b: string) => number = compareVersions,
 ): ReleaseOutput[] {
   const latest = new Map<string, T>()
   const componentCount = groupBy === "major" ? 1 : groupBy === "minor" ? 2 : 3
@@ -36,11 +59,11 @@ export function groupByVersion<T>(
     if (!parts?.length) continue
     const key = parts.slice(0, componentCount).join(".")
     const current = latest.get(key)
-    if (!current || compareVersions(versionOf(item), versionOf(current)) > 0) {
+    if (!current || compare(versionOf(item), versionOf(current)) > 0) {
       latest.set(key, item)
     }
   }
-  return [...latest.values()].map(toOutput).sort((a, b) => compareVersions(b.release, a.release))
+  return [...latest.values()].map(toOutput).sort((a, b) => compare(b.release, a.release))
 }
 
 export async function run(): Promise<void> {
@@ -51,6 +74,14 @@ export async function run(): Promise<void> {
   const excludesPattern: string = core.getInput("excludes")
   const includesPattern: string = core.getInput("includes")
   const fallbackToTags: boolean = core.getInput("fallbackToTags").toLowerCase() === "true"
+  const releasesSinceInput = core.getInput("releasesSince").trim()
+  const releasesSince = releasesSinceInput ? parseSemVer(releasesSinceInput) : null
+  if (releasesSinceInput && !releasesSince) {
+    core.setFailed(
+      `Invalid releasesSince value "${releasesSinceInput}". Expected a SemVer version.`,
+    )
+    return
+  }
   const groupByInput = core.getInput("groupBy")
   if (groupByInput && !["major", "minor", "patch"].includes(groupByInput)) {
     core.setFailed(`Invalid groupBy value "${groupByInput}". Expected one of: major, minor, patch.`)
@@ -86,12 +117,13 @@ export async function run(): Promise<void> {
       core.setFailed("Invalid repository format. Owner or repo is empty.")
       return
     }
-    const releases = await octokit.repos.listReleases({
-      owner,
-      repo,
-    })
-    core.debug(`Fetched ${releases.data.length} releases from API`)
-    let data = releases.data
+    const releases = releasesSince
+      ? await fetchAllPages((page) =>
+          octokit.repos.listReleases({ owner, repo, per_page: PER_PAGE, page }),
+        )
+      : (await octokit.repos.listReleases({ owner, repo })).data
+    core.debug(`Fetched ${releases.length} releases from API`)
+    let data = releases
     if (!includePreReleases) {
       data = data.filter((x) => x.prerelease !== true)
       core.debug(`After prerelease filter: ${data.length} releases`)
@@ -107,6 +139,31 @@ export async function run(): Promise<void> {
     if (includesRegex) {
       data = data.filter((x) => includesRegex!.test(x.tag_name))
       core.info(`::debug::After includes regex filter: ${data.length} releases`)
+    }
+    if (releasesSince) {
+      data = data.filter((x) => {
+        const version = parseSemVer(x.tag_name)
+        return (
+          version !== null &&
+          semver.gt(version, releasesSince) &&
+          (includePreReleases || version.prerelease.length === 0)
+        )
+      })
+      core.debug(`After releasesSince filter: ${data.length} releases`)
+      if (releases.length > 0 || !fallbackToTags) {
+        const toOutput = (x: (typeof data)[number]) => ({
+          release: x.tag_name,
+          id: String(x.id),
+          description: String(x.body),
+          url: String(x.url),
+          assetsUrl: String(x.assets_url),
+        })
+        const output = groupBy
+          ? groupByVersion(data, groupBy, (x) => x.tag_name, toOutput, compareSemVerTags)
+          : data.sort((a, b) => compareSemVerTags(b.tag_name, a.tag_name)).map(toOutput)
+        core.setOutput("release", JSON.stringify(output))
+        return
+      }
     }
     if (data.length) {
       if (groupBy) {
@@ -137,12 +194,13 @@ export async function run(): Promise<void> {
       core.setOutput("assetsUrl", String(data[0].assets_url))
     } else if (fallbackToTags) {
       core.info("No releases found after applying filters, falling back to tags")
-      const tags = await octokit.repos.listTags({
-        owner,
-        repo,
-      })
-      core.debug(`Fetched ${tags.data.length} tags from API`)
-      let tagData = tags.data
+      const tags = releasesSince
+        ? await fetchAllPages((page) =>
+            octokit.repos.listTags({ owner, repo, per_page: PER_PAGE, page }),
+          )
+        : (await octokit.repos.listTags({ owner, repo })).data
+      core.debug(`Fetched ${tags.length} tags from API`)
+      let tagData = tags
       if (excludesRegex) {
         tagData = tagData.filter((x) => !excludesRegex!.test(x.name))
         core.debug(`After excludes regex filter: ${tagData.length} tags`)
@@ -150,6 +208,28 @@ export async function run(): Promise<void> {
       if (includesRegex) {
         tagData = tagData.filter((x) => includesRegex!.test(x.name))
         core.debug(`After includes regex filter: ${tagData.length} tags`)
+      }
+      if (releasesSince) {
+        tagData = tagData.filter((x) => {
+          const version = parseSemVer(x.name)
+          return (
+            version !== null &&
+            semver.gt(version, releasesSince) &&
+            (includePreReleases || version.prerelease.length === 0)
+          )
+        })
+        const toOutput = (x: (typeof tagData)[number]): ReleaseOutput => ({
+          release: x.name,
+          id: x.commit.sha,
+          description: "",
+          url: x.commit.url,
+          assetsUrl: "",
+        })
+        const output = groupBy
+          ? groupByVersion(tagData, groupBy, (x) => x.name, toOutput, compareSemVerTags)
+          : tagData.sort((a, b) => compareSemVerTags(b.name, a.name)).map(toOutput)
+        core.setOutput("release", JSON.stringify(output))
+        return
       }
       if (tagData.length) {
         if (groupBy) {
