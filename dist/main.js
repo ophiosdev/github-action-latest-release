@@ -38,6 +38,26 @@ exports.groupByVersion = groupByVersion;
 exports.run = run;
 const core = __importStar(require("@actions/core"));
 const rest_1 = require("@octokit/rest");
+const semver = __importStar(require("semver"));
+const PER_PAGE = 100;
+async function fetchAllPages(fetchPage) {
+    const items = [];
+    for (let page = 1;; page += 1) {
+        const response = await fetchPage(page);
+        items.push(...response.data);
+        if (response.data.length < PER_PAGE)
+            return items;
+    }
+}
+function parseSemVer(version) {
+    const normalized = version.replace(/^[vV]/, "");
+    if (normalized.trim() !== normalized || /^[vV]/.test(normalized))
+        return null;
+    return semver.parse(normalized);
+}
+function compareSemVerTags(a, b) {
+    return semver.compare(parseSemVer(a), parseSemVer(b));
+}
 function compareVersions(a, b) {
     const aParts = a.match(/\d+/g)?.map(Number) ?? [];
     const bParts = b.match(/\d+/g)?.map(Number) ?? [];
@@ -50,7 +70,7 @@ function compareVersions(a, b) {
     }
     return a.localeCompare(b);
 }
-function groupByVersion(items, groupBy, versionOf, toOutput) {
+function groupByVersion(items, groupBy, versionOf, toOutput, compare = compareVersions) {
     const latest = new Map();
     const componentCount = groupBy === "major" ? 1 : groupBy === "minor" ? 2 : 3;
     for (const item of items) {
@@ -59,11 +79,11 @@ function groupByVersion(items, groupBy, versionOf, toOutput) {
             continue;
         const key = parts.slice(0, componentCount).join(".");
         const current = latest.get(key);
-        if (!current || compareVersions(versionOf(item), versionOf(current)) > 0) {
+        if (!current || compare(versionOf(item), versionOf(current)) > 0) {
             latest.set(key, item);
         }
     }
-    return [...latest.values()].map(toOutput).sort((a, b) => compareVersions(b.release, a.release));
+    return [...latest.values()].map(toOutput).sort((a, b) => compare(b.release, a.release));
 }
 async function run() {
     const repository = core.getInput("repository");
@@ -73,6 +93,12 @@ async function run() {
     const excludesPattern = core.getInput("excludes");
     const includesPattern = core.getInput("includes");
     const fallbackToTags = core.getInput("fallbackToTags").toLowerCase() === "true";
+    const releasesSinceInput = core.getInput("releasesSince").trim();
+    const releasesSince = releasesSinceInput ? parseSemVer(releasesSinceInput) : null;
+    if (releasesSinceInput && !releasesSince) {
+        core.setFailed(`Invalid releasesSince value "${releasesSinceInput}". Expected a SemVer version.`);
+        return;
+    }
     const groupByInput = core.getInput("groupBy");
     if (groupByInput && !["major", "minor", "patch"].includes(groupByInput)) {
         core.setFailed(`Invalid groupBy value "${groupByInput}". Expected one of: major, minor, patch.`);
@@ -106,12 +132,11 @@ async function run() {
             core.setFailed("Invalid repository format. Owner or repo is empty.");
             return;
         }
-        const releases = await octokit.repos.listReleases({
-            owner,
-            repo,
-        });
-        core.debug(`Fetched ${releases.data.length} releases from API`);
-        let data = releases.data;
+        const releases = releasesSince
+            ? await fetchAllPages((page) => octokit.repos.listReleases({ owner, repo, per_page: PER_PAGE, page }))
+            : (await octokit.repos.listReleases({ owner, repo })).data;
+        core.debug(`Fetched ${releases.length} releases from API`);
+        let data = releases;
         if (!includePreReleases) {
             data = data.filter((x) => x.prerelease !== true);
             core.debug(`After prerelease filter: ${data.length} releases`);
@@ -127,6 +152,29 @@ async function run() {
         if (includesRegex) {
             data = data.filter((x) => includesRegex.test(x.tag_name));
             core.info(`::debug::After includes regex filter: ${data.length} releases`);
+        }
+        if (releasesSince) {
+            data = data.filter((x) => {
+                const version = parseSemVer(x.tag_name);
+                return (version !== null &&
+                    semver.gt(version, releasesSince) &&
+                    (includePreReleases || version.prerelease.length === 0));
+            });
+            core.debug(`After releasesSince filter: ${data.length} releases`);
+            if (releases.length > 0 || !fallbackToTags) {
+                const toOutput = (x) => ({
+                    release: x.tag_name,
+                    id: String(x.id),
+                    description: String(x.body),
+                    url: String(x.url),
+                    assetsUrl: String(x.assets_url),
+                });
+                const output = groupBy
+                    ? groupByVersion(data, groupBy, (x) => x.tag_name, toOutput, compareSemVerTags)
+                    : data.sort((a, b) => compareSemVerTags(b.tag_name, a.tag_name)).map(toOutput);
+                core.setOutput("release", JSON.stringify(output));
+                return;
+            }
         }
         if (data.length) {
             if (groupBy) {
@@ -148,12 +196,11 @@ async function run() {
         }
         else if (fallbackToTags) {
             core.info("No releases found after applying filters, falling back to tags");
-            const tags = await octokit.repos.listTags({
-                owner,
-                repo,
-            });
-            core.debug(`Fetched ${tags.data.length} tags from API`);
-            let tagData = tags.data;
+            const tags = releasesSince
+                ? await fetchAllPages((page) => octokit.repos.listTags({ owner, repo, per_page: PER_PAGE, page }))
+                : (await octokit.repos.listTags({ owner, repo })).data;
+            core.debug(`Fetched ${tags.length} tags from API`);
+            let tagData = tags;
             if (excludesRegex) {
                 tagData = tagData.filter((x) => !excludesRegex.test(x.name));
                 core.debug(`After excludes regex filter: ${tagData.length} tags`);
@@ -161,6 +208,26 @@ async function run() {
             if (includesRegex) {
                 tagData = tagData.filter((x) => includesRegex.test(x.name));
                 core.debug(`After includes regex filter: ${tagData.length} tags`);
+            }
+            if (releasesSince) {
+                tagData = tagData.filter((x) => {
+                    const version = parseSemVer(x.name);
+                    return (version !== null &&
+                        semver.gt(version, releasesSince) &&
+                        (includePreReleases || version.prerelease.length === 0));
+                });
+                const toOutput = (x) => ({
+                    release: x.name,
+                    id: x.commit.sha,
+                    description: "",
+                    url: x.commit.url,
+                    assetsUrl: "",
+                });
+                const output = groupBy
+                    ? groupByVersion(tagData, groupBy, (x) => x.name, toOutput, compareSemVerTags)
+                    : tagData.sort((a, b) => compareSemVerTags(b.name, a.name)).map(toOutput);
+                core.setOutput("release", JSON.stringify(output));
+                return;
             }
             if (tagData.length) {
                 if (groupBy) {
