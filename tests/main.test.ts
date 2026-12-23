@@ -7,7 +7,11 @@ const { inputs, outputs, failure, api } = vi.hoisted(() => ({
   failure: { message: "" },
   api: {
     releases: [] as unknown[],
+    releasePages: [] as unknown[][],
+    releaseCalls: [] as { page?: number; per_page?: number }[],
     tags: [] as unknown[],
+    tagPages: [] as unknown[][],
+    tagCalls: [] as { page?: number; per_page?: number }[],
     throwUp: "",
     throwNonError: false as boolean,
   },
@@ -29,12 +33,18 @@ vi.mock("@actions/core", () => ({
 vi.mock("@octokit/rest", () => ({
   Octokit: class {
     repos = {
-      listReleases: async () => {
+      listReleases: async (options: { page?: number; per_page?: number }) => {
+        api.releaseCalls.push(options)
         if (api.throwUp) throw new Error(api.throwUp)
         if (api.throwNonError) throw "not an Error"
-        return { data: api.releases }
+        return {
+          data: api.releasePages[(options.page ?? 1) - 1] ?? api.releases,
+        }
       },
-      listTags: async () => ({ data: api.tags }),
+      listTags: async (options: { page?: number; per_page?: number }) => {
+        api.tagCalls.push(options)
+        return { data: api.tagPages[(options.page ?? 1) - 1] ?? api.tags }
+      },
     }
   },
 }))
@@ -156,7 +166,11 @@ describe("run", () => {
     for (const key of Object.keys(outputs)) delete outputs[key]
     failure.message = ""
     api.releases = []
+    api.releasePages = []
+    api.releaseCalls = []
     api.tags = []
+    api.tagPages = []
+    api.tagCalls = []
     api.throwUp = ""
     api.throwNonError = false
     inputs.repository = "owner/repo"
@@ -251,6 +265,213 @@ describe("run", () => {
       "2.2.0",
       "1.19.5",
     ])
+  })
+
+  it.each(["v1.0.0", "1.0.0", "V1.0.0"])(
+    "returns SemVer releases newer than %s, sorted newest first",
+    async (since) => {
+      inputs.releasesSince = since
+      api.releases = [
+        release("v1.12.0", 120),
+        release("v1.10.10", 110),
+        release("V1.10.8", 108),
+        release("v1.10.5", 105),
+        release("v1.10.0", 100),
+        release("latest", 1),
+      ]
+
+      await run()
+
+      expect(JSON.parse(outputs.release)).toEqual([
+        {
+          release: "v1.12.0",
+          id: "120",
+          description: "body of v1.12.0",
+          url: "https://api.github.com/repos/owner/repo/releases/120",
+          assetsUrl: "https://api.github.com/repos/owner/repo/releases/120/assets",
+        },
+        {
+          release: "v1.10.10",
+          id: "110",
+          description: "body of v1.10.10",
+          url: "https://api.github.com/repos/owner/repo/releases/110",
+          assetsUrl: "https://api.github.com/repos/owner/repo/releases/110/assets",
+        },
+        {
+          release: "V1.10.8",
+          id: "108",
+          description: "body of V1.10.8",
+          url: "https://api.github.com/repos/owner/repo/releases/108",
+          assetsUrl: "https://api.github.com/repos/owner/repo/releases/108/assets",
+        },
+        {
+          release: "v1.10.5",
+          id: "105",
+          description: "body of v1.10.5",
+          url: "https://api.github.com/repos/owner/repo/releases/105",
+          assetsUrl: "https://api.github.com/repos/owner/repo/releases/105/assets",
+        },
+        {
+          release: "v1.10.0",
+          id: "100",
+          description: "body of v1.10.0",
+          url: "https://api.github.com/repos/owner/repo/releases/100",
+          assetsUrl: "https://api.github.com/repos/owner/repo/releases/100/assets",
+        },
+      ])
+      expect(outputs.id).toBeUndefined()
+      expect(outputs.description).toBeUndefined()
+      expect(outputs.url).toBeUndefined()
+      expect(outputs.assetsUrl).toBeUndefined()
+      expect(failure.message).toBe("")
+    },
+  )
+
+  it("returns an empty array without falling back when releases are not newer", async () => {
+    inputs.releasesSince = "1.12.0"
+    inputs.fallbackToTags = "true"
+    api.releases = [release("v1.10.0", 100), release("v1.12.0", 120)]
+    api.tags = [{ name: "v2.0.0", commit: { sha: "sha2", url: "https://u/v2.0.0" } }]
+
+    await run()
+
+    expect(outputs.release).toBe("[]")
+    expect(failure.message).toBe("")
+    expect(api.tagCalls).toEqual([])
+  })
+
+  it("keeps newer releases after an older backport in API order", async () => {
+    inputs.releasesSince = "v1.10.5"
+    api.releases = [
+      release("v1.12.0", 120),
+      release("v1.10.4", 104),
+      release("v1.11.0", 110),
+    ]
+
+    await run()
+
+    expect((JSON.parse(outputs.release) as ReleaseOutput[]).map((item) => item.release)).toEqual([
+      "v1.12.0",
+      "v1.11.0",
+    ])
+  })
+
+  it("paginates releases and checks all pages in SemVer order", async () => {
+    inputs.releasesSince = "v1.10.0"
+    api.releasePages = [
+      [
+        release("v1.12.0", 120),
+        ...Array.from({ length: 99 }, (_, index) => release(`v1.9.${index}`, index)),
+      ],
+      [release("v1.10.10", 200), release("v1.10.0", 201)],
+    ]
+
+    await run()
+
+    const versions = (JSON.parse(outputs.release) as ReleaseOutput[]).map((item) => item.release)
+    expect(versions).toEqual(["v1.12.0", "v1.10.10"])
+    expect(api.releaseCalls.map(({ page, per_page }) => [page, per_page])).toEqual([
+      [1, 100],
+      [2, 100],
+    ])
+  })
+
+  it("filters before grouping and applies release filters with releasesSince", async () => {
+    inputs.releasesSince = "v1.3.0"
+    inputs.includes = "^v1\\."
+    inputs.excludes = "skip"
+    inputs.includeDrafts = "true"
+    inputs.includePreReleases = "true"
+    inputs.groupBy = "minor"
+    api.releases = [
+      release("v1.3.0", 130),
+      release("v1.3.5", 135, { draft: true }),
+      release("v1.4.0-beta.1", 140, { prerelease: true }),
+      release("v1.5.0-skip", 150),
+      release("v2.0.0", 200),
+    ]
+
+    await run()
+
+    expect((JSON.parse(outputs.release) as ReleaseOutput[]).map((item) => item.release)).toEqual([
+      "v1.4.0-beta.1",
+      "v1.3.5",
+    ])
+    expect(outputs.id).toBeUndefined()
+  })
+
+  it("excludes SemVer prerelease tags unless includePreReleases is enabled", async () => {
+    inputs.releasesSince = "1.0.0"
+    api.releases = [
+      release("v2.0.0-beta.1", 200),
+      release("v1.9.0", 190),
+      release("v3.0.0", 300, { draft: true }),
+    ]
+
+    await run()
+
+    expect((JSON.parse(outputs.release) as ReleaseOutput[]).map((item) => item.release)).toEqual([
+      "v1.9.0",
+    ])
+  })
+
+  it("accepts whitespace as an empty releasesSince input", async () => {
+    inputs.releasesSince = "   "
+    api.releases = [release("1.0.0", 100)]
+
+    await run()
+
+    expect(outputs.release).toBe("1.0.0")
+    expect(outputs.id).toBe("100")
+    expect(api.releaseCalls).toEqual([{ owner: "owner", repo: "repo" }])
+  })
+
+  it.each(["v1.2", "v 1.2.3"])(
+    "fails cleanly for invalid releasesSince value %s",
+    async (value) => {
+      inputs.releasesSince = value
+
+      await run()
+
+      expect(failure.message).toBe(
+        `Invalid releasesSince value "${value}". Expected a SemVer version.`,
+      )
+      expect(api.releaseCalls).toEqual([])
+    },
+  )
+
+  it("paginates and filters tag fallback when releasesSince is set", async () => {
+    inputs.releasesSince = "v1.0.0"
+    inputs.fallbackToTags = "true"
+    api.tagPages = [
+      Array.from({ length: 100 }, (_, index) => ({
+        name: `v1.0.${index + 1}`,
+        commit: { sha: `sha${index + 1}`, url: `https://u/v1.0.${index + 1}` },
+      })),
+      [
+        { name: "v2.0.0", commit: { sha: "sha200", url: "https://u/v2.0.0" } },
+        { name: "v1.0.0", commit: { sha: "sha100", url: "https://u/v1.0.0" } },
+        { name: "latest", commit: { sha: "sha0", url: "https://u/latest" } },
+      ],
+    ]
+
+    await run()
+
+    const releases = JSON.parse(outputs.release) as ReleaseOutput[]
+    expect(releases[0]).toEqual({
+      release: "v2.0.0",
+      id: "sha200",
+      description: "",
+      url: "https://u/v2.0.0",
+      assetsUrl: "",
+    })
+    expect(releases).toHaveLength(101)
+    expect(api.tagCalls.map(({ page, per_page }) => [page, per_page])).toEqual([
+      [1, 100],
+      [2, 100],
+    ])
+    expect(outputs.id).toBeUndefined()
+    expect(failure.message).toBe("")
   })
 
   it("falls back to the latest tag and supports grouping there too", async () => {
